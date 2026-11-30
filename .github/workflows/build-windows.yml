@@ -1,0 +1,108 @@
+name: Build Windows App
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'GeoTrace.zip'
+      - '.github/workflows/build-windows.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Extract source
+        run: |
+          if (Test-Path GeoTrace.zip) { Expand-Archive GeoTrace.zip -DestinationPath src-root -Force; $root = 'src-root' } else { $root = '.' }
+          $sln = Get-ChildItem $root -Recurse -Filter GCSAR.GeoTrace.sln | Select-Object -First 1
+          if (-not $sln) { throw 'GCSAR.GeoTrace.sln not found' }
+          "PROJ=$($sln.DirectoryName)" >> $env:GITHUB_ENV
+
+      - name: Run verification tests
+        run: |
+          dotnet run --project "$env:PROJ\tests\GCSAR.GeoTrace.Verify" -c Release
+          if ($LASTEXITCODE -ne 0) { throw "Verification failed ($LASTEXITCODE)" }
+
+      - name: Publish self-contained app
+        run: |
+          dotnet publish "$env:PROJ\src\GCSAR.GeoTrace.App\GCSAR.GeoTrace.App.csproj" -c Release -r win-x64 --self-contained true -p:PublishSingleFile=true -p:IncludeNativeLibrariesForSelfExtract=true -p:DebugType=none -o publish
+          if ($LASTEXITCODE -ne 0) { throw 'Publish failed' }
+          $guide = "$env:PROJ\docs\GeoTrace_Layers_ArcGIS_Guide.docx"
+          if (Test-Path $guide) { Copy-Item $guide publish }
+
+      - name: Build installer
+        run: |
+          function Find-Iscc { Get-ChildItem "${env:ProgramFiles(x86)}\Inno Setup*\ISCC.exe", "$env:ProgramFiles\Inno Setup*\ISCC.exe" -ErrorAction SilentlyContinue | Select-Object -First 1 }
+          $iscc = Find-Iscc
+          if (-not $iscc) { choco install innosetup -y --no-progress; $iscc = Find-Iscc }
+          if (-not $iscc) { throw 'Inno Setup not found' }
+
+          [xml]$csproj = Get-Content "$env:PROJ\src\GCSAR.GeoTrace.App\GCSAR.GeoTrace.App.csproj" -Raw
+          $version = "$($csproj.Project.PropertyGroup.Version)".Trim()
+
+          @'
+          [Setup]
+          AppId={{6F0B7C2E-3D9A-4B57-9E1C-8A4D2F6B1C35}
+          AppName=GCSAR GeoTrace
+          AppVersion={#AppVersion}
+          AppPublisher=GCSAR - Natural Resources Research
+          DefaultDirName={autopf}\GCSAR GeoTrace
+          DisableProgramGroupPage=yes
+          PrivilegesRequired=lowest
+          ArchitecturesAllowed=x64compatible
+          ArchitecturesInstallIn64BitMode=x64compatible
+          OutputDir=installer
+          OutputBaseFilename=GeoTrace-Setup-{#AppVersion}
+          Compression=lzma2
+          SolidCompression=yes
+          WizardStyle=modern
+          UninstallDisplayIcon={app}\GCSAR.GeoTrace.exe
+
+          [Languages]
+          #if FileExists(CompilerPath + "Languages\Arabic.isl")
+          Name: "arabic"; MessagesFile: "compiler:Languages\Arabic.isl"
+          #endif
+          Name: "english"; MessagesFile: "compiler:Default.isl"
+
+          [Tasks]
+          Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"
+
+          [Files]
+          Source: "publish\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs
+
+          [Icons]
+          Name: "{autoprograms}\GCSAR GeoTrace"; Filename: "{app}\GCSAR.GeoTrace.exe"
+          Name: "{autodesktop}\GCSAR GeoTrace"; Filename: "{app}\GCSAR.GeoTrace.exe"; Tasks: desktopicon
+
+          [Run]
+          Filename: "{app}\GCSAR.GeoTrace.exe"; Description: "{cm:LaunchProgram,GCSAR GeoTrace}"; Flags: nowait postinstall skipifsilent
+          '@ | Set-Content installer.iss -Encoding utf8BOM
+
+          & $iscc.FullName "/DAppVersion=$version" installer.iss
+          if ($LASTEXITCODE -ne 0) { throw 'Installer build failed' }
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: GeoTrace-Setup
+          path: installer/*.exe
+          if-no-files-found: error
+
+      - name: Upload portable version
+        uses: actions/upload-artifact@v4
+        with:
+          name: GeoTrace-Portable
+          path: publish/
+          if-no-files-found: error
